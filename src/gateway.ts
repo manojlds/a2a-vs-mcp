@@ -7,15 +7,28 @@ import {
   ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client as A2aClient,
 } from "@a2a-js/sdk/client";
 import { rpc, type Tap, type WireFrame } from "./clients/mcp-client.ts";
-import { agentModel } from "./agent.ts";
+import { tapFetch } from "./clients/tap-fetch.ts";
+import { agentModel, type RunState } from "./agent.ts";
+import type { Orchestrator, Via } from "./orchestrator.ts";
+import { A2UI_EXTENSION, A2UI_MIME, BASIC_CATALOG } from "./a2ui.ts";
 
-export type AgentId = "mcp" | "a2a";
+export type AgentId = "mcp" | "a2a" | "orch-mcp" | "orch-a2a";
+const AGENTS: AgentId[] = ["mcp", "a2a", "orch-mcp", "orch-a2a"];
 /** Protocol-neutral phase, for the UI's logic. `status` keeps each protocol's own word. */
 type Phase = "running" | "waiting" | "done" | "failed" | "cancelled";
 type Turn = {
   id: string; role: "user" | "agent"; text: string; at: number; endedAt?: number;
   status?: string; phase?: Phase; statusMessage?: string; question?: string; taskId?: string;
+  /** A rendered result: an MCP App View (HTML for a sandboxed iframe) or A2UI messages (native components). */
+  widget?: Widget;
 };
+type Widget =
+  | { kind: "mcp-app"; uri: string; html: string; toolInput: Record<string, unknown>; toolResult: unknown }
+  | { kind: "a2ui"; messages: unknown[] };
+/** What a click in an A2UI widget sends back: the A2UI action, run as the next turn. */
+type A2uiAction = { name: string; surfaceId: string; sourceComponentId: string; context: Record<string, unknown>; timestamp: string; userMessage?: string };
+/** A2UI 1.0: the renderer this client offers on every A2A message. Without it the agent sends no A2UI. */
+const A2UI_CAPABILITIES = { a2uiRendererCapabilities: { "1.0": { supportedCatalogIds: [BASIC_CATALOG] } } };
 type Thread = {
   id: string; agent: AgentId; title: string; createdAt: number; turns: Turn[]; contextId?: string;
   wire: WireFrame[]; busy: boolean;
@@ -25,7 +38,7 @@ type Control = { answer: (text: string) => Promise<void>; cancel: () => Promise<
 const EVENT = "agent.task.updated";
 const WIRE_LIMIT = 3000;
 
-export function createGateway(base: string) {
+export function createGateway(base: string, orchestrators: Record<Via, Orchestrator>) {
   const router = express.Router();
   router.use(express.json());
   const threads = new Map<string, Thread>();
@@ -42,10 +55,16 @@ export function createGateway(base: string) {
     send({ type: "wire", threadId: t.id, frame });
   };
 
-  // ---------- MCP: tools/call -> task, events/stream for live updates, tasks/get for details ----------
+  // ---------- MCP: tools/call -> task; subscriptions/listen for its status; events/stream for the answer text ----------
+  const toolUi = new Map<string, string | undefined>(); // threadId -> run_agent's _meta.ui.resourceUri
+
   async function mcpTurn(t: Thread, turn: Turn, text: string) {
     const url = `${base}/mcp`;
     const tap = tapFor(t);
+    if (!toolUi.has(t.id)) { // MCP Apps: a host learns which tools have a View from tools/list
+      const list: any = await rpc(url, { method: "tools/list", params: {} }, { tap });
+      toolUi.set(t.id, list.result?.tools?.find((x: any) => x.name === "run_agent")?._meta?.ui?.resourceUri);
+    }
     // Take the event log's cursor first, so the subscription opened after the call misses nothing.
     const head: any = await rpc(url, { method: "events/poll", params: { name: EVENT, cursor: null } }, { tap });
     const call: any = await rpc(url, { method: "tools/call", params: { name: "run_agent", arguments: { goal: text, contextId: t.id } } }, { tap });
@@ -55,6 +74,7 @@ export function createGateway(base: string) {
     let finish!: () => void;
     const finished = new Promise<void>((ok) => (finish = ok));
     let key = "";
+    let completedResult: any;
     const apply = (s: any) => {
       turn.status = s.status;
       if (s.statusMessage) turn.statusMessage = s.statusMessage;
@@ -67,6 +87,7 @@ export function createGateway(base: string) {
       if (s.status === "completed") {
         turn.text = s.result?.content?.map((c: any) => c.text ?? "").join("") ?? "";
         turn.phase = s.result?.isError ? "failed" : "done";
+        if (s.result?.structuredContent) completedResult = s.result;
       }
       if (s.status === "cancelled") turn.phase = "cancelled";
       if (s.status === "failed") { turn.phase = "failed"; turn.text = s.error?.message ?? "failed"; }
@@ -76,6 +97,13 @@ export function createGateway(base: string) {
     const refresh = async () => { const g: any = await rpc(url, { method: "tasks/get", params: { taskId: task.taskId } }, { tap }); if (g.kind === "result") apply(g.result); };
     apply(task);
     const ac = new AbortController();
+    // Standard (Tasks extension): every status change arrives as notifications/tasks with the full task.
+    const listen = rpc(url, { method: "subscriptions/listen", params: { notifications: { taskIds: [task.taskId] } } }, {
+      tap, signal: ac.signal,
+      onNotification: (n) => { if (n.method === "notifications/tasks" && n.params?.taskId === task.taskId) apply(n.params); },
+    }).catch(() => undefined);
+    // Not standard: a task's answer text only exists once it completes, so this server streams partial text in its
+    // own Events event type. Only clients that know `agent.task.updated` get it.
     const stream = rpc(url, {
       method: "events/stream",
       params: { name: EVENT, arguments: { taskId: task.taskId }, cursor: head.result?.cursor ?? null, heartbeatMs: 10_000 },
@@ -84,12 +112,7 @@ export function createGateway(base: string) {
       onNotification: (n) => {
         if (n.method !== "notifications/events/event") return;
         const d = n.params.data;
-        if (d.status === "working") {
-          turn.status = "working"; turn.phase = "running"; turn.question = undefined;
-          turn.statusMessage = d.statusMessage;
-          if (d.partial) turn.text = d.partial; // non-standard: this server streams the answer in its own event
-          changed(t);
-        } else void refresh(); // the event says something changed; the task itself is the source of truth
+        if (d.partial && turn.phase === "running") { turn.text = d.partial; changed(t); }
       },
     }).catch(() => undefined);
     controls.set(t.id, {
@@ -101,52 +124,27 @@ export function createGateway(base: string) {
     });
     await finished;
     ac.abort();
-    await stream;
+    await Promise.all([stream, listen]);
+    const uri = toolUi.get(t.id);
+    if (completedResult && uri) { // MCP Apps: fetch the View; the browser renders it and hands it the result
+      const r: any = await rpc(url, { method: "resources/read", params: { uri } }, { tap });
+      const html = r.result?.contents?.[0]?.text;
+      if (html) { turn.widget = { kind: "mcp-app", uri, html, toolInput: { goal: text }, toolResult: completedResult }; changed(t); }
+    }
   }
 
   // ---------- A2A: SendStreamingMessage, follow-up message for input-required, CancelTask ----------
-  function tapFetch(tap: Tap): typeof fetch {
-    return async (input, init) => {
-      const url = String(input instanceof Request ? input.url : input);
-      let body: unknown = undefined;
-      try { body = init?.body ? JSON.parse(String(init.body)) : undefined; } catch { body = init?.body; }
-      const label = (body as any)?.method ?? `${init?.method ?? "GET"} ${new URL(url).pathname}`;
-      tap({ at: Date.now(), dir: "out", kind: "request", label, body: { url, headers: init?.headers, body } });
-      const res = await fetch(input, init);
-      if ((res.headers.get("content-type") ?? "").includes("text/event-stream") && res.body) {
-        const [mine, theirs] = res.body.tee();
-        void (async () => {
-          const reader = mine.pipeThrough(new TextDecoderStream()).getReader();
-          let buf = "";
-          for (;;) {
-            const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
-            if (done) break;
-            buf += value;
-            let i;
-            while ((i = buf.indexOf("\n\n")) >= 0) {
-              const data = buf.slice(0, i).split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).join("");
-              buf = buf.slice(i + 2);
-              if (!data) continue;
-              let m: any; try { m = JSON.parse(data); } catch { m = data; }
-              const r = m?.result ?? m;
-              const kind = r?.statusUpdate ? "statusUpdate" : r?.artifactUpdate ? "artifactUpdate" : r?.task ? "task" : r?.message ? "message" : "event";
-              tap({ at: Date.now(), dir: "in", kind: m?.error ? "error" : "notification", label: `${label} → ${kind}`, body: m });
-            }
-          }
-        })();
-        return new Response(theirs, { status: res.status, statusText: res.statusText, headers: res.headers });
-      }
-      const text = await res.clone().text();
-      let parsed: unknown = text; try { parsed = JSON.parse(text); } catch {}
-      tap({ at: Date.now(), dir: "in", kind: (parsed as any)?.error ? "error" : "response", label, body: parsed });
-      return res;
-    };
-  }
+  /** Activates the A2UI extension on every request (its spec's X-A2A-Extensions header). */
+  const withA2ui = (f: typeof fetch): typeof fetch => (input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("X-A2A-Extensions", A2UI_EXTENSION);
+    return f(input, { ...init, headers });
+  };
 
   async function a2aClient(t: Thread) {
     let c = a2aClients.get(t.id);
     if (!c) {
-      const f = tapFetch(tapFor(t));
+      const f = withA2ui(tapFetch(tapFor(t)));
       c = await new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
         transports: [new JsonRpcTransportFactory({ fetchImpl: f })],
         cardResolver: new DefaultAgentCardResolver({ fetchImpl: f } as any),
@@ -161,11 +159,14 @@ export function createGateway(base: string) {
     : state === "TASK_STATE_CANCELED" ? "cancelled" : state === "TASK_STATE_FAILED" || state === "TASK_STATE_REJECTED" ? "failed" : "running";
   const partsText = (parts: any[] | undefined) => (parts ?? []).flatMap((p) => p.content?.$case === "text" ? [p.content.value] : []).join("");
 
-  async function a2aTurn(t: Thread, turn: Turn, text: string) {
+  async function a2aTurn(t: Thread, turn: Turn, text: string, action?: A2uiAction) {
     const client = await a2aClient(t);
     let task: Task | undefined;
-    const stream = async (message: string, ids: { taskId?: string; contextId?: string }) => {
-      const req = SendMessageRequest.fromJSON({ message: { messageId: randomUUID(), role: "ROLE_USER", parts: [{ text: message, mediaType: "text/plain" }], ...ids } });
+    const stream = async (message: string, ids: { taskId?: string; contextId?: string }, act?: A2uiAction) => {
+      // A click in an A2UI widget goes back as a DataPart holding the A2UI action; anything else as text.
+      const parts = act ? [{ data: [{ version: "1.0", action: act }], metadata: { mimeType: A2UI_MIME } }]
+        : [{ text: message, mediaType: "text/plain" }];
+      const req = SendMessageRequest.fromJSON({ message: { messageId: randomUUID(), role: "ROLE_USER", parts, metadata: A2UI_CAPABILITIES, ...ids } });
       for await (const ev of client.sendMessageStream(req)) {
         const p = ev.payload;
         if (p?.$case === "task") {
@@ -178,12 +179,15 @@ export function createGateway(base: string) {
           if (turn.phase === "waiting") turn.question = msg; else { turn.question = undefined; if (msg) turn.statusMessage = msg; }
           if (turn.phase === "failed" && msg) turn.text = msg;
         } else if (p?.$case === "artifactUpdate") {
-          turn.text = (p.value.append ? turn.text : "") + partsText(p.value.artifact?.parts);
+          const a = p.value.artifact;
+          const ui = a?.parts.find((x: any) => x.content?.$case === "data" && (x.metadata as any)?.mimeType === A2UI_MIME);
+          if (ui) turn.widget = { kind: "a2ui", messages: (ui.content as any).value }; // A2UI: native components
+          else turn.text = (p.value.append ? turn.text : "") + partsText(a?.parts);
         }
         changed(t);
       }
     };
-    await stream(text, { contextId: t.contextId });
+    await stream(text, { contextId: t.contextId }, action);
     controls.set(t.id, {
       answer: async (answer) => {
         turn.question = undefined; turn.phase = "running"; changed(t);
@@ -200,6 +204,40 @@ export function createGateway(base: string) {
     });
   }
 
+  // ---------- Orchestrator: the user talks to an agent that delegates to the research agent ----------
+  // The user's side is in-process (it's their own agent); the wire panel shows the orchestrator's calls to the
+  // research agent, over MCP or A2A.
+  async function orchTurn(t: Thread, turn: Turn, text: string) {
+    const o = orchestrators[t.agent === "orch-mcp" ? "mcp" : "a2a"];
+    const key = `thread:${t.id}`;
+    o.setTap(await o.runtime.conversationId(key), tapFor(t));
+    const ref = await o.runtime.start(key, text, randomUUID());
+    turn.taskId = `${ref.conversationId}:${ref.submissionId}`;
+    let finish!: () => void;
+    const finished = new Promise<void>((ok) => (finish = ok));
+    let questionKey = "";
+    const apply = (s: RunState) => {
+      turn.status = s.status;
+      if (s.statusMessage) turn.statusMessage = s.statusMessage;
+      turn.question = s.status === "input_required" ? s.question?.text : undefined;
+      questionKey = s.question?.key ?? questionKey;
+      turn.phase = s.status === "input_required" ? "waiting" : s.status === "completed" ? "done"
+        : s.status === "failed" ? "failed" : s.status === "cancelled" ? "cancelled" : "running";
+      if (s.partial) turn.text = s.partial;
+      if (s.status === "completed") turn.text = s.answer ?? "";
+      if (s.status === "failed") turn.text = s.error ?? "failed";
+      changed(t);
+      if (turn.phase === "done" || turn.phase === "failed" || turn.phase === "cancelled") finish();
+    };
+    const stop = await o.runtime.follow(ref, apply);
+    controls.set(t.id, {
+      answer: async (answer) => { await o.runtime.answer(ref, questionKey, answer); },
+      cancel: async () => { await o.runtime.cancel(ref); },
+    });
+    await finished;
+    await stop();
+  }
+
   function finishTurn(t: Thread, turn: Turn) {
     turn.endedAt = Date.now();
     t.busy = false;
@@ -207,7 +245,7 @@ export function createGateway(base: string) {
     changed(t);
   }
 
-  async function runTurn(t: Thread, text: string) {
+  async function runTurn(t: Thread, text: string, action?: A2uiAction) {
     const turn: Turn = { id: randomUUID(), role: "agent", text: "", at: Date.now(), phase: "running", status: "sending" };
     t.turns.push({ id: randomUUID(), role: "user", text, at: Date.now() }, turn);
     if (t.turns.length === 2) t.title = text.slice(0, 60);
@@ -215,7 +253,8 @@ export function createGateway(base: string) {
     changed(t);
     try {
       if (t.agent === "mcp") { await mcpTurn(t, turn, text); finishTurn(t, turn); }
-      else { await a2aTurn(t, turn, text); if (turn.phase !== "waiting") finishTurn(t, turn); }
+      else if (t.agent === "orch-mcp" || t.agent === "orch-a2a") { await orchTurn(t, turn, text); finishTurn(t, turn); }
+      else { await a2aTurn(t, turn, text, action); if (turn.phase !== "waiting") finishTurn(t, turn); }
     } catch (e) {
       turn.phase = "failed"; turn.text = `Gateway error: ${(e as Error).message}`;
       finishTurn(t, turn);
@@ -228,9 +267,13 @@ export function createGateway(base: string) {
       model: agentModel(),
       agents: [
         { id: "mcp", name: "Research agent", protocol: "MCP 2026-07-28", via: "tools/call → Tasks extension",
-          features: ["tasks", "events (beta)", "skills (beta)", "elicitation"], endpoint: `${base}/mcp` },
+          features: ["tasks", "events (beta)", "skills (beta)", "elicitation", "MCP Apps"], endpoint: `${base}/mcp` },
         { id: "a2a", name: "Research agent", protocol: "A2A 1.0", via: "SendStreamingMessage (JSON-RPC)",
-          features: ["streaming", "push notifications", "input-required", "agent card"], endpoint: `${base}/.well-known/agent-card.json` },
+          features: ["streaming", "push notifications", "input-required", "agent card", "A2UI"], endpoint: `${base}/.well-known/agent-card.json` },
+        { id: "orch-mcp", name: "Orchestrator agent", protocol: "agent → agent over MCP", via: "delegate → tools/call task",
+          features: ["durable wait on a remote task", "question relayed to you", "cascading cancel"], endpoint: `${base}/mcp` },
+        { id: "orch-a2a", name: "Orchestrator agent", protocol: "agent → agent over A2A", via: "delegate → SendMessage task",
+          features: ["durable wait on a remote task", "question relayed to you", "cascading cancel"], endpoint: `${base}/.well-known/agent-card.json` },
       ],
     });
   });
@@ -238,10 +281,10 @@ export function createGateway(base: string) {
   router.get("/discovery/:agent", async (req, res) => {
     const frames: WireFrame[] = [];
     const tap: Tap = (f) => frames.push(f);
-    if (req.params.agent === "mcp") {
+    if (req.params.agent === "mcp" || req.params.agent === "orch-mcp") {
       const url = `${base}/mcp`;
       for (const method of ["server/discover", "tools/list", "skills/list", "events/list"]) await rpc(url, { method, params: {} }, { tap });
-      await rpc(url, { method: "resources/read", params: { uri: "skill://delegate-research/SKILL.md" } }, { tap });
+      await rpc(url, { method: "resources/read", params: { uri: "skill://run-agent/SKILL.md" } }, { tap });
     } else {
       await tapFetch(tap)(`${base}/.well-known/agent-card.json`, { headers: { "A2A-Version": "1.0" } });
     }
@@ -256,7 +299,7 @@ export function createGateway(base: string) {
   });
   router.post("/threads", (req, res) => {
     const agent = req.body?.agent as AgentId;
-    if (agent !== "mcp" && agent !== "a2a") return void res.status(400).json({ error: "agent must be mcp or a2a" });
+    if (!AGENTS.includes(agent)) return void res.status(400).json({ error: `agent must be one of ${AGENTS.join(", ")}` });
     const t: Thread = { id: randomUUID(), agent, title: "New chat", createdAt: Date.now(), turns: [], wire: [], busy: false };
     threads.set(t.id, t);
     changed(t);
@@ -270,6 +313,30 @@ export function createGateway(base: string) {
     void runTurn(t, text);
     res.json({ ok: true });
   });
+  // MCP Apps: the View's tools/call, proxied by the host to the server.
+  router.post("/threads/:id/app-tool", async (req, res) => {
+    const t = threads.get(req.params.id);
+    if (!t || t.agent !== "mcp") return void res.status(400).json({ error: "no such MCP thread" });
+    const r: any = await rpc(`${base}/mcp`, { method: "tools/call", params: { name: req.body?.name, arguments: req.body?.arguments ?? {} } }, { tap: tapFor(t) });
+    res.json(r.kind === "result" ? r.result : { isError: true, content: [{ type: "text", text: r.error?.message ?? "error" }] });
+  });
+  // A2UI: a user action from a rendered surface, sent to the agent as the next turn.
+  router.post("/threads/:id/a2ui-action", (req, res) => {
+    const t = threads.get(req.params.id);
+    const action = req.body?.action as A2uiAction | undefined;
+    if (!t || t.agent !== "a2a" || !action?.name) return void res.status(400).json({ error: "no such A2A thread or no action" });
+    if (t.busy) return void res.status(409).json({ error: "the agent is still working on the last message" });
+    void runTurn(t, action.userMessage ?? String(action.context?.prompt ?? action.name), action);
+    res.json({ ok: true });
+  });
+  // Frames between the host page and an MCP App View (postMessage), recorded with the thread's wire.
+  router.post("/threads/:id/wire", (req, res) => {
+    const t = threads.get(req.params.id);
+    if (!t) return void res.status(404).json({ error: "no such thread" });
+    tapFor(t)({ at: Date.now(), dir: req.body?.dir === "in" ? "in" : "out", kind: req.body?.kind ?? "notification",
+      label: String(req.body?.label ?? "postMessage"), body: req.body?.body });
+    res.json({ ok: true });
+  });
   router.post("/threads/:id/answer", async (req, res) => {
     const c = controls.get(req.params.id);
     if (!c) return void res.status(409).json({ error: "nothing is waiting for an answer" });
@@ -281,6 +348,13 @@ export function createGateway(base: string) {
     if (!c) return void res.status(409).json({ error: "nothing is running" });
     await c.cancel().catch((e) => console.error("[gateway] cancel", e));
     res.json({ ok: true });
+  });
+  // An orchestrator run's state and the remote tasks it delegated, read from storage (works after a restart).
+  router.get("/orchestrator/:via/runs/:conversation/:submission", async (req, res) => {
+    const o = orchestrators[req.params.via as Via];
+    if (!o) return void res.status(404).json({ error: "no such orchestrator" });
+    const ref = { conversationId: Number(req.params.conversation), submissionId: Number(req.params.submission) };
+    res.json({ state: await o.runtime.state(ref), delegations: o.delegations(ref.conversationId) });
   });
   router.get("/stream", (req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });

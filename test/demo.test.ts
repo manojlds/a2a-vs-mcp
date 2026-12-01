@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-test("all scenarios pass over MCP and A2A", { timeout: 180_000 }, async () => {
+test("all scenarios pass over MCP and A2A", { timeout: 240_000 }, async () => {
   const { stdout } = await run(process.execPath, ["src/demo.ts"], {
     env: { ...process.env, AGENT_MODEL: "faux", DEMO_PORT: "4420", AGENT_STEP_MS: "250", NO_COLOR: "1" }, maxBuffer: 10 * 1024 * 1024,
   });
@@ -25,6 +25,17 @@ test("all scenarios pass over MCP and A2A", { timeout: 180_000 }, async () => {
   has(/\[a2a\] GetTask after restart => completed/);
   has(/\[mcp\] => Report on "budget.*Human said: yes\./);
   has(/\[a2a\] => Report on "budget.*Human said: yes\./);
+  has(/\[mcp\] subscriptions\/listen acknowledged \["[0-9a-f-]+"\]; \d+ notifications\/tasks: working -> .*completed/);
+  has(/\[mcp\] run_agent _meta\.ui\.resourceUri = ui:\/\/research\/report\.html; resources\/read -> text\/html;profile=mcp-app/);
+  has(/\[a2a\] A2UI processor accepted them: surface report_\w+ with \d+ components/);
   has(/\[mcp\] events\/stream delivered \d+ agent\.task\.updated events; last: completed/);
   has(/\[a2a\] push webhook received \d+ status updates .*completed/);
+  for (const side of ["mcp", "a2a"]) {
+    has(new RegExp(`\\[${side}\\] orchestrator asks its human: "The research agent asks: Publish`));
+    has(new RegExp(`\\[${side}\\] => The research agent says: .*Human said: yes\\.`));
+    has(new RegExp(`\\[${side}\\] cancelled the orchestrator -> its delegated task \\w+ is cancel+ed`));
+    has(new RegExp(`\\[${side}\\] after restart the orchestrator followed task \\w+ again => The research agent says: Report on "crash safety"`));
+  }
+  has(/\[mcp\] orchestrator -> research agent: tools\/call, .*subscriptions\/listen, tasks\/update/);
+  has(/\[a2a\] orchestrator -> research agent: .*SendMessage, .*SubscribeToTask, .*SendMessage/);
 });

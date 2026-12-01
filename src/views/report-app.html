@@ -1,0 +1,102 @@
+<!doctype html>
+<!--
+  The MCP App View for run_agent (MCP Apps, ext-apps spec 2026-01-26). The server serves it as
+  ui://research/report.html with mimeType text/html;profile=mcp-app; the host renders it in a sandboxed iframe.
+
+  It speaks the View side of the protocol directly, JSON-RPC over postMessage, with no SDK, so every message shows
+  up on the wire: ui/initialize, ui/notifications/tool-input and tool-result, ui/message, tools/call, size-changed.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --ink: #354134; --muted: #7e8378; --line: #e6e7dd; --green: #486343; --sage: #e7eddc; --paper: #fbfbf7; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; color: var(--ink); background: transparent; }
+  .card { border: 1px solid var(--line); border-radius: 12px; background: var(--paper); padding: 14px 16px; }
+  .kicker { font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  h1 { font-size: 16px; margin: 4px 0 10px; }
+  ul { margin: 0 0 12px; padding-left: 18px; }
+  li { margin: 3px 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: #fff; color: var(--ink);
+           border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+  button.primary { background: var(--green); border-color: var(--green); color: #fff; }
+  button:disabled { opacity: .55; cursor: default; }
+  .rate { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); color: var(--muted); font-size: 12.5px; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="card" id="root"><div class="kicker">MCP App</div><p class="muted">Waiting for the tool…</p></div>
+<script>
+  let nextId = 1;
+  const pending = new Map();
+  const send = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    send({ id, method, params });
+  });
+  const notify = (method, params) => send({ method, params });
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const root = document.getElementById("root");
+
+  function resize() { notify("ui/notifications/size-changed", { height: Math.ceil(document.documentElement.scrollHeight) }); }
+
+  function render(report) {
+    root.innerHTML = `
+      <div class="kicker">MCP App · research report</div>
+      <h1>${esc(report.title)}</h1>
+      <ul>${report.findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>
+      <div class="row">${report.nextSteps.map((s, i) =>
+        `<button class="${i === 0 ? "primary" : ""}" data-step="${i}">${esc(s)}</button>`).join("")}</div>
+      <div class="rate row">Was this useful?
+        <button data-rate="useful">👍</button><button data-rate="not useful">👎</button>
+        <span id="rated"></span></div>`;
+    root.querySelectorAll("[data-step]").forEach((b) => b.addEventListener("click", async () => {
+      b.disabled = true;
+      // ui/message: ask the host to send this as the user's next chat message.
+      await request("ui/message", { role: "user", content: [{ type: "text", text: report.nextSteps[Number(b.dataset.step)] }] });
+    }));
+    root.querySelectorAll("[data-rate]").forEach((b) => b.addEventListener("click", async () => {
+      root.querySelectorAll("[data-rate]").forEach((x) => (x.disabled = true));
+      // tools/call: the View calls an app-only server tool through the host. The model never sees this tool.
+      const r = await request("tools/call", { name: "rate_report", arguments: { title: report.title, rating: b.dataset.rate } });
+      document.getElementById("rated").textContent = r?.content?.[0]?.text ?? "";
+      resize();
+    }));
+    resize();
+  }
+
+  window.addEventListener("message", (e) => {
+    if (e.source !== window.parent) return;
+    const m = e.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id !== undefined && pending.has(m.id) && !m.method) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(m.error) : p.resolve(m.result);
+      return;
+    }
+    if (m.method === "ui/notifications/tool-input") {
+      root.innerHTML = `<div class="kicker">MCP App</div><p class="muted">Researching: ${esc(m.params?.arguments?.goal ?? "")}</p>`;
+      resize();
+    } else if (m.method === "ui/notifications/tool-result") {
+      const report = m.params?.structuredContent;
+      if (report?.findings) render(report);
+      else { root.innerHTML = `<div class="kicker">MCP App</div><p class="muted">No report for this answer.</p>`; resize(); }
+    } else if (m.method === "ui/resource-teardown" && m.id !== undefined) {
+      send({ id: m.id, result: {} });
+    } else if (m.id !== undefined && m.method) {
+      send({ id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+    }
+  });
+
+  request("ui/initialize", {
+    appInfo: { name: "research-report", version: "0.1.0" },
+    appCapabilities: {},
+    protocolVersion: "2026-01-26",
+  }).then(() => { notify("ui/notifications/initialized", {}); resize(); });
+</script>
+</body>
+</html>

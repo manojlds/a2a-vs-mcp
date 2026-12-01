@@ -11,6 +11,7 @@ import { createMcp } from "./mcp.ts";
 import { createGateway } from "./gateway.ts";
 import { existsSync } from "node:fs";
 import { openAdapterDb } from "./store.ts";
+import { openOrchestrator } from "./orchestrator.ts";
 
 export async function startServer(opts: { port?: number; dataDir?: string } = {}) {
   const port = opts.port ?? Number(process.env.PORT ?? 4410);
@@ -22,16 +23,29 @@ export async function startServer(opts: { port?: number; dataDir?: string } = {}
   const db = openAdapterDb(join(dataDir, "adapters.sqlite"));
   const mcp = await createMcp(agent, db, { skillsDir: resolve(import.meta.dirname, "../skills") });
   const a2a = await createA2a(agent, db, base);
+  // A second agent that calls this one over HTTP, once per protocol: agent to agent. Own storage, same process.
+  const orchestrators = {
+    mcp: await openOrchestrator({ via: "mcp", dbPath: join(dataDir, "orchestrator-mcp.sqlite"), db, base }),
+    a2a: await openOrchestrator({ via: "a2a", dbPath: join(dataDir, "orchestrator-a2a.sqlite"), db, base }),
+  };
 
   const app = express();
   const mcpNode = toNodeHandler(mcp.handler);
   const hostOk = localhostHostValidation();
-  app.all("/mcp", express.json({ limit: "4mb" }), (req, res) => { if (hostOk(req, res)) void mcpNode(req, res, req.body); });
+  app.all("/mcp", express.json({ limit: "4mb" }), (req, res) => {
+    if (!hostOk(req, res)) return;
+    const ac = new AbortController();
+    const listen = mcp.listenTasks(req.body, ac.signal); // task status notifications, in front of the SDK
+    if (!listen) return void mcpNode(req, res, req.body);
+    res.on("close", () => ac.abort());
+    res.writeHead(listen.status, Object.fromEntries(listen.headers));
+    void (async () => { for await (const chunk of listen.body as any) res.write(chunk); res.end(); })().catch(() => res.end());
+  });
   app.use(`/${AGENT_CARD_PATH}`, agentCardHandler({ agentCardProvider: a2a.handler }));
   app.use("/a2a/jsonrpc", jsonRpcHandler({ requestHandler: a2a.handler, userBuilder: UserBuilder.noAuthentication }));
   app.use("/a2a/rest", restHandler({ requestHandler: a2a.handler, userBuilder: UserBuilder.noAuthentication }));
 
-  app.use("/api", createGateway(base)); // the chat UI's backend: an MCP host and A2A client of this same server
+  app.use("/api", createGateway(base, orchestrators)); // the chat UI's backend: an MCP host and A2A client of this same server
   const ui = resolve(import.meta.dirname, "../dist/ui");
   if (existsSync(ui)) {
     app.use(express.static(ui));
@@ -44,6 +58,7 @@ export async function startServer(opts: { port?: number; dataDir?: string } = {}
   async function close() {
     server.closeAllConnections();
     await new Promise((ok) => server.close(ok));
+    for (const o of Object.values(orchestrators)) await o.close();
     await mcp.close();
     await a2a.close();
     await agent.close();

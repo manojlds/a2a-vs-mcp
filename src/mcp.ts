@@ -3,8 +3,11 @@
 //   io.modelcontextprotocol/skills  (SEP-2640, served by the SDK's SkillsExtension)
 //   io.modelcontextprotocol/events  (SEP-3415, Beta, hand-rolled: no SDK support yet)
 //
+//   io.modelcontextprotocol/ui      (MCP Apps, ext-apps spec 2026-01-26): run_agent's result renders as an HTML View
+//
 // The agent runs *inside* MCP: `run_agent` is a tool whose call becomes a durable task.
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import * as z from "zod";
 import {
@@ -20,6 +23,10 @@ export const EVENTS = "io.modelcontextprotocol/events";
 const TASK_TTL_MS = 3_600_000;
 const POLL_MS = 250;
 const SUB_META = "io.modelcontextprotocol/subscriptionId";
+/** MCP Apps: the View for run_agent's result, and the MIME type a host requires before it renders one. */
+export const REPORT_UI = "ui://research/report.html";
+const MCP_APP_MIME = "text/html;profile=mcp-app";
+const reportView = readFileSync(new URL("./views/report-app.html", import.meta.url), "utf8");
 
 type TaskRow = { task_id: string; conversation_id: number; submission_id: number; created_at: string; ttl_ms: number | null };
 
@@ -92,10 +99,6 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
     });
     if (finished) await stop(); else followed.set(taskId, async () => { followed.delete(taskId); await stop(); });
   }
-  // On boot, re-follow every unfinished task. Its work is already resuming inside pi-durable.
-  for (const r of db.prepare("select * from mcp_tasks").all() as TaskRow[]) {
-    if (!isTerminal(await agent.state(refOf(r)))) await follow(r.task_id, refOf(r));
-  }
 
   const mcpStatus = (s: RunState) => s.status === "failed" ? "completed" : s.status; // agent failure = isError result
   const askKey = (s: RunState) => `ask-${s.question!.key}`;
@@ -108,7 +111,9 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
   });
   const toolResult = (s: RunState) => s.status === "failed"
     ? { resultType: "complete", content: [{ type: "text", text: `Agent failed: ${s.error}` }], isError: true }
-    : { resultType: "complete", content: [{ type: "text", text: s.answer ?? "" }], isError: false };
+    : { resultType: "complete", content: [{ type: "text", text: s.answer ?? "" }], isError: false,
+        // MCP Apps: the View renders structuredContent; hosts without the extension still get the text above.
+        ...(s.report && { structuredContent: s.report }) };
 
   /** The DetailedTask view `tasks/get` returns, derived from durable agent state on every call. */
   async function view(r: TaskRow) {
@@ -121,6 +126,12 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
       ...(status === "input_required" && { inputRequests: { [askKey(s)]: askRequest(s) } }),
       ...(status === "completed" && { result: toolResult(s) }),
     };
+  }
+
+  // On boot, re-follow every unfinished task. Its work is already resuming inside pi-durable. (After the helpers above:
+  // following can report a change straight away, and that report uses them.)
+  for (const r of db.prepare("select * from mcp_tasks").all() as TaskRow[]) {
+    if (!isTerminal(await agent.state(refOf(r)))) await follow(r.task_id, refOf(r));
   }
 
   const wantsTasks = (ctx: any) => !!ctx.mcpReq.envelope?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS];
@@ -178,7 +189,7 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
   function factory() {
     const mcp = new McpServer({ name: "durable-agent", version: "0.1.0" }, {
       capabilities: { extensions: { [TASKS]: {}, [EVENTS]: { listChanged: false } } },
-      instructions: "A durable research agent. Read skill://delegate-research/SKILL.md for how to use it.",
+      instructions: "A durable research agent. Read skill://run-agent/SKILL.md for how to use it.",
       requestState: { verify: codec.verify },
     });
     skills.attach(mcp);
@@ -187,6 +198,7 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
       title: "Run the research agent",
       description: "Hand a goal to the durable research agent. With the Tasks extension this returns a task immediately.",
       inputSchema: z.object({ goal: z.string(), contextId: z.string().optional() }),
+      _meta: { ui: { resourceUri: REPORT_UI } },
     }, async ({ goal, contextId }, ctx: any) => {
       if (!wantsTasks(ctx)) return runInline(goal, contextId, ctx) as any;
       const taskId = randomUUID();
@@ -195,6 +207,21 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
       insert.run(taskId, ref.conversationId, ref.submissionId, created, TASK_TTL_MS); // durable before we answer
       await follow(taskId, ref);
       return { resultType: "task", ...(await view(row(taskId)!)) } as any;
+    });
+
+    // MCP Apps: the View the host fetches with resources/read and renders in a sandboxed iframe.
+    mcp.registerResource("research-report", REPORT_UI, {
+      title: "Research report", description: "Interactive card for run_agent's report", mimeType: MCP_APP_MIME,
+    }, async () => ({ contents: [{ uri: REPORT_UI, mimeType: MCP_APP_MIME, text: reportView }] }));
+
+    // App-only tool: the View calls it through the host (tools/call over postMessage); the model is not offered it.
+    mcp.registerTool("rate_report", {
+      title: "Rate a report", description: "Record whether a report was useful. Called by the report View.",
+      inputSchema: z.object({ title: z.string(), rating: z.enum(["useful", "not useful"]) }),
+      _meta: { ui: { resourceUri: REPORT_UI, visibility: ["app"] } },
+    }, async ({ title, rating }) => {
+      console.log(`[mcp] report rated ${rating}: ${title}`);
+      return { content: [{ type: "text", text: `Thanks, noted as ${rating}.` }] };
     });
 
     const s = mcp.server;
@@ -272,10 +299,71 @@ export async function createMcp(agent: AgentRuntime, db: AdapterDb, opts: { skil
     return mcp;
   }
 
+  /**
+   * Tasks extension, "Task Status Notifications": `subscriptions/listen` with `notifications.taskIds`, answered with
+   * `notifications/tasks` carrying the full task (what `tasks/get` would return) whenever it changes. The SDK's
+   * handler serves `subscriptions/listen` itself and only knows the core list-changed types, so this runs in front
+   * of it. Returns undefined for any listen request that doesn't ask for tasks.
+   */
+  function listenTasks(message: any, signal: AbortSignal): Response | undefined {
+    const taskIds = message?.params?.notifications?.taskIds;
+    if (message?.method !== "subscriptions/listen" || !Array.isArray(taskIds) || taskIds.length === 0) return undefined;
+    const id = message.id;
+    const declared = !!message.params?._meta?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS];
+    if (!declared) {
+      return Response.json({ jsonrpc: "2.0", id, error: { code: -32021, message: "Missing required client capability",
+        data: { requiredCapabilities: { extensions: { [TASKS]: {} } } } } });
+    }
+    const honored = taskIds.filter((t: unknown) => typeof t === "string" && row(t));
+    const meta = { [SUB_META]: id };
+    const enc = new TextEncoder();
+    let closed = false;
+    let ctl!: ReadableStreamDefaultController<Uint8Array>;
+    const last = new Map<string, string>();
+    const write = (frame: string) => { if (!closed) try { ctl.enqueue(enc.encode(frame)); } catch {} };
+    const notify = (method: string, params: Record<string, unknown>) =>
+      write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method, params: { ...params, _meta: meta } })}\n\n`);
+    const push = async (taskId: string) => {
+      const r = row(taskId);
+      if (!r || closed) return;
+      const task = await view(r);
+      const { lastUpdatedAt, ...rest } = task;
+      const key = JSON.stringify(rest); // only real changes, not every answer chunk
+      if (last.get(taskId) === key) return;
+      last.set(taskId, key);
+      notify("notifications/tasks", task);
+    };
+    const onEvent = (e: Occurrence) => { const t = String(e.data.taskId); if (honored.includes(t)) void push(t); };
+    let beat: ReturnType<typeof setInterval> | undefined;
+    const teardown = () => {
+      if (closed) return;
+      closed = true;
+      events.off("event", onEvent);
+      clearInterval(beat);
+      try { ctl.close(); } catch {}
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctl = c;
+        notify("notifications/subscriptions/acknowledged", { notifications: { taskIds: honored } });
+        if (honored.length === 0) {
+          write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", _meta: meta } })}\n\n`);
+          return teardown();
+        }
+        events.on("event", onEvent);
+        for (const t of honored) void push(t); // current state first, so a late subscriber misses nothing
+        beat = setInterval(() => write(": keepalive\n\n"), 15_000);
+      },
+      cancel: teardown,
+    });
+    signal.addEventListener("abort", teardown, { once: true });
+    return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform" } });
+  }
+
   const handler = createMcpHandler(factory, { legacy: "reject", onerror: (e) => console.error("[mcp]", e.message) });
   async function close() {
     for (const stop of followed.values()) await stop();
     await handler.close();
   }
-  return { handler, close };
+  return { handler, close, listenTasks };
 }

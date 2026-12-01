@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowUp, ChevronRight, CircleStop, Compass, Loader2, MessageSquarePlus, Network, PanelRight, Plug, Radio } from "lucide-react";
+import { WidgetView, type Widget } from "./widgets.tsx";
+import { ArrowUp, Bot, ChevronRight, CircleStop, Compass, Loader2, MessageSquarePlus, Network, PanelRight, Plug, Radio } from "lucide-react";
 
 // ---------- types shared with src/gateway.ts ----------
-type AgentId = "mcp" | "a2a";
+type AgentId = "mcp" | "a2a" | "orch-mcp" | "orch-a2a";
+/** The protocol on the wire: the orchestrators call the research agent over MCP or A2A. */
+const proto = (a: AgentId) => (a === "mcp" || a === "orch-mcp" ? "mcp" : "a2a");
+const SHORT: Record<AgentId, string> = { mcp: "MCP", a2a: "A2A", "orch-mcp": "Agent → MCP", "orch-a2a": "Agent → A2A" };
+const orch = (a: AgentId) => a.startsWith("orch-");
 type Phase = "running" | "waiting" | "done" | "failed" | "cancelled";
 type Turn = {
   id: string; role: "user" | "agent"; text: string; at: number; endedAt?: number;
-  status?: string; phase?: Phase; statusMessage?: string; question?: string; taskId?: string;
+  status?: string; phase?: Phase; statusMessage?: string; question?: string; taskId?: string; widget?: Widget;
 };
 type Thread = { id: string; agent: AgentId; title: string; createdAt: number; turns: Turn[]; busy: boolean; wireCount: number; contextId?: string };
 type Frame = { at: number; dir: "out" | "in"; kind: "request" | "response" | "notification" | "error"; label: string; body: any };
@@ -28,11 +33,10 @@ const HOW: Record<AgentId, { title: string; steps: string[]; streaming: string }
     title: "The agent runs inside MCP, as a tool whose call becomes a task",
     steps: [
       "`tools/call run_agent` returns at once with `resultType: \"task\"`",
-      "`events/stream` (Events extension) pushes `agent.task.updated`",
-      "`tasks/get` fetches the task when its status changes",
+      "`subscriptions/listen` → `notifications/tasks` pushes the full task on every change",
       "`input_required` → the answer goes back with `tasks/update`",
     ],
-    streaming: "No standard streaming for task results. The answer text here rides in this server's own `partial` event field.",
+    streaming: "Status is pushed in the standard way; the answer text is not. It rides in this server's own `agent.task.updated` event over `events/stream`.",
   },
   a2a: {
     title: "The agent is a remote peer, discovered through its Agent Card",
@@ -44,10 +48,31 @@ const HOW: Record<AgentId, { title: string; steps: string[]; streaming: string }
     ],
     streaming: "Native: the answer streams as `artifactUpdate` chunks with `append: true`.",
   },
+  "orch-mcp": {
+    title: "You talk to an orchestrator agent; it calls the research agent over MCP",
+    steps: [
+      "its `delegate` tool sends `tools/call run_agent` and parks durably on the task",
+      "it follows the task with `tasks/get` and `subscriptions/listen`",
+      "a question comes up as `input_required`; the orchestrator asks you, then sends `tasks/update`",
+      "cancel the orchestrator and it sends `tasks/cancel`",
+    ],
+    streaming: "These frames are the orchestrator's, not yours: one agent calling another over MCP.",
+  },
+  "orch-a2a": {
+    title: "You talk to an orchestrator agent; it calls the research agent over A2A",
+    steps: [
+      "its `delegate` tool sends `SendMessage` and parks durably on the task",
+      "it follows the task with `GetTask` and `SubscribeToTask`",
+      "a question comes up as `INPUT_REQUIRED`; the orchestrator asks you, then sends a message on the same `taskId`",
+      "cancel the orchestrator and it sends `CancelTask`",
+    ],
+    streaming: "These frames are the orchestrator's, not yours: one agent calling another over A2A.",
+  },
 };
 
 const AgentIcon = ({ agent, size = 16 }: { agent: AgentId; size?: number }) =>
-  agent === "mcp" ? <Plug size={size} strokeWidth={1.8} /> : <Network size={size} strokeWidth={1.8} />;
+  orch(agent) ? <Bot size={size} strokeWidth={1.8} />
+    : agent === "mcp" ? <Plug size={size} strokeWidth={1.8} /> : <Network size={size} strokeWidth={1.8} />;
 
 export function App() {
   const [info, setInfo] = useState<Info>();
@@ -162,7 +187,7 @@ export function App() {
           <div className="segmented" role="tablist" aria-label="Agent">
             {info?.agents.map((a) => (
               <button key={a.id} role="tab" aria-selected={agent === a.id} className={`${a.id} ${agent === a.id ? "active" : ""}`} onClick={() => pickAgent(a.id)}>
-                <AgentIcon agent={a.id} /> {a.id === "mcp" ? "MCP" : "A2A"}
+                <AgentIcon agent={a.id} /> {SHORT[a.id]}
               </button>
             ))}
           </div>
@@ -192,8 +217,10 @@ function Messages({ thread, agent, onPick }: { thread?: Thread; agent: AgentId; 
     return (
       <div className="messages empty">
         <span className={`agent-badge big ${agent}`}><AgentIcon agent={agent} size={26} /></span>
-        <h2>Chat with the {agent === "mcp" ? "MCP" : "A2A"} agent</h2>
-        <p className="muted">Same durable agent, same model. Only the protocol between you and it changes. Watch the wire panel.</p>
+        <h2>{orch(agent) ? `Chat with an agent that calls the research agent over ${SHORT[proto(agent)]}` : `Chat with the ${SHORT[agent]} agent`}</h2>
+        <p className="muted">{orch(agent)
+          ? "Your agent delegates research to the same durable research agent. The wire panel shows the calls between the two agents."
+          : "Same durable agent, same model. Only the protocol between you and it changes. Watch the wire panel."}</p>
         <div className="suggestions">
           {["What can you do?", "Research durable execution for AI agents", "Look into our pricing page and confirm with me before publishing"].map((s) => (
             <button key={s} className="suggestion" onClick={() => onPick(s)}>{s}</button>
@@ -222,8 +249,8 @@ function AgentTurn({ turn, thread }: { turn: Turn; thread: Thread }) {
       <span className={`agent-badge ${thread.agent}`}><AgentIcon agent={thread.agent} size={14} /></span>
       <div className="message-body">
         <div className="message-meta">
-          <strong>Research agent</strong>
-          {turn.taskId && <code title={turn.taskId}>task {turn.taskId.slice(0, 8)}</code>}
+          <strong>{orch(thread.agent) ? "Orchestrator agent" : "Research agent"}</strong>
+          {turn.taskId && <code title={turn.taskId}>{orch(thread.agent) ? "run" : "task"} {turn.taskId.slice(0, 8)}</code>}
           {turn.status && <span className={`state ${turn.phase}`}>{turn.status}</span>}
           {!running && turn.endedAt && <small>{secs.toFixed(1)}s</small>}
         </div>
@@ -245,9 +272,12 @@ function AgentTurn({ turn, thread }: { turn: Turn; thread: Thread }) {
               <button type="button" className="ghost" onClick={() => void reply("yes")}>Yes</button>
               <button type="button" className="ghost" onClick={() => void reply("no")}>No</button>
             </form>
-            <small>{thread.agent === "mcp" ? "Sent as tasks/update with inputResponses" : "Sent as a new message on the same taskId"}. The question survives a server restart.</small>
+            <small>{orch(thread.agent)
+              ? `Goes to the orchestrator, which passes it on ${thread.agent === "orch-mcp" ? "with tasks/update" : "as a message on the same taskId"}`
+              : thread.agent === "mcp" ? "Sent as tasks/update with inputResponses" : "Sent as a new message on the same taskId"}. The question survives a server restart.</small>
           </div>
         )}
+        {turn.widget && turn.phase === "done" && <WidgetView threadId={thread.id} widget={turn.widget} />}
         {turn.phase === "cancelled" && <div className="status-line">Cancelled.</div>}
       </div>
     </div>
@@ -290,7 +320,7 @@ function WirePanel({ agent, frames, discovery, onClose }: { agent: AgentId; fram
       <header className="wire-header">
         <div>
           <div className="eyebrow">{discovery ? "Discovery" : "On the wire"}</div>
-          <h3><Radio size={14} /> {agent === "mcp" ? "MCP 2026-07-28" : "A2A 1.0"} <small>{frames.length} frames</small></h3>
+          <h3><Radio size={14} /> {proto(agent) === "mcp" ? "MCP 2026-07-28" : "A2A 1.0"}{orch(agent) ? " · agent → agent" : ""} <small>{frames.length} frames</small></h3>
         </div>
         <button className="ghost icon" onClick={onClose} title="Hide"><PanelRight size={15} /></button>
       </header>
@@ -321,6 +351,7 @@ function summarize(f: Frame): string {
     const p = b?.body?.params ?? b?.body;
     if (!p) return b?.url ?? "";
     if (p.name && p.arguments) return `${p.name} ${JSON.stringify(p.arguments)}`;
+    if (p.notifications?.taskIds) return `taskIds ${p.notifications.taskIds.map((t: string) => t.slice(0, 8)).join(", ")}`;
     if (p.taskId) return `taskId ${String(p.taskId).slice(0, 8)}${p.inputResponses ? " + inputResponses" : ""}`;
     if (p.message) return `"${p.message.parts?.map((x: any) => x.text).join("") ?? ""}"${p.message.taskId ? ` → task ${p.message.taskId.slice(0, 8)}` : ""}`;
     if (p.id) return `id ${String(p.id).slice(0, 8)}`;
@@ -328,6 +359,11 @@ function summarize(f: Frame): string {
     return "";
   }
   if (b?.error) return `${b.error.code} ${b.error.message}`;
+  if (f.label === "notifications/tasks") {
+    const t = b.params ?? {};
+    return `${String(t.taskId).slice(0, 8)} ${t.status}${t.statusMessage ? ` · ${t.statusMessage}` : ""}${t.inputRequests ? " · inputRequests" : ""}${t.result ? " · result" : ""}`;
+  }
+  if (f.label === "notifications/subscriptions/acknowledged") return `taskIds ${(b.params?.notifications?.taskIds ?? []).map((t: string) => t.slice(0, 8)).join(", ") || "none"}`;
   if (f.label === "notifications/events/event") {
     const d = b.params?.data ?? {};
     return d.partial ? `${d.status} · partial (${d.partial.length} chars)` : `${d.status}${d.statusMessage ? ` · ${d.statusMessage}` : ""}`;

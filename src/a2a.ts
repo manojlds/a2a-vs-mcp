@@ -13,6 +13,7 @@ import {
   type AgentExecutionEvent, type AgentExecutor, type ExecutionEventBus, type TaskStore,
 } from "@a2a-js/sdk/server";
 import { isTerminal, type AgentRuntime, type RunRef, type RunState } from "./agent.ts";
+import { A2UI_EXTENSION, A2UI_MIME, BASIC_CATALOG, actionText, reportSurface, wantsA2ui } from "./a2ui.ts";
 import type { AdapterDb } from "./store.ts";
 
 const now = () => new Date().toISOString();
@@ -67,7 +68,7 @@ export const newSent = (): Sent => ({ text: "", status: "" });
  * The A2A events one agent state produces. The answer streams as chunks of one artifact (append: true), then the
  * final text replaces it (append: false, lastChunk: true). Status updates go out only when the status line changes.
  */
-function eventsFor(s: RunState, taskId: string, contextId: string, sent: Sent) {
+function eventsFor(s: RunState, taskId: string, contextId: string, sent: Sent, ui = false) {
   const out: AgentExecutionEvent[] = [];
   const artifact = (text: string, append: boolean, lastChunk: boolean) => AgentEvent.artifactUpdate(TaskArtifactUpdateEvent.fromJSON({
     taskId, contextId, append, lastChunk,
@@ -81,6 +82,16 @@ function eventsFor(s: RunState, taskId: string, contextId: string, sent: Sent) {
     sent.text = s.partial;
   }
   if (s.status === "completed") out.push(artifact(s.answer ?? "", false, true));
+  if (s.status === "completed" && s.report && ui) {
+    // A2UI: the report as a second artifact, one DataPart holding the list of A2UI messages.
+    out.push(AgentEvent.artifactUpdate(TaskArtifactUpdateEvent.fromJSON({
+      taskId, contextId, append: false, lastChunk: true,
+      artifact: {
+        artifactId: `${taskId}-ui`, name: "report-ui",
+        parts: [{ data: reportSurface(`report_${taskId.replace(/-/g, "_")}`, s.report), metadata: { mimeType: A2UI_MIME } }],
+      },
+    })));
+  }
   const text = s.status === "input_required" ? s.question!.text : s.error ?? s.statusMessage;
   const key = `${s.status}|${text ?? ""}`;
   if (key !== sent.status) {
@@ -93,7 +104,10 @@ function eventsFor(s: RunState, taskId: string, contextId: string, sent: Sent) {
 }
 
 const refOf = (task: Task | undefined): RunRef | undefined => (task?.metadata as any)?.run;
-const userText = (m: Message) => m.parts.flatMap((p) => p.content?.$case === "text" ? [p.content.value] : []).join("");
+const uiOf = (task: Task | undefined): boolean => !!(task?.metadata as any)?.a2ui;
+/** The text to run: the message's text parts, or the A2UI action a button click sent. */
+const userText = (m: Message) =>
+  actionText(m.parts) ?? m.parts.flatMap((p) => p.content?.$case === "text" ? [p.content.value] : []).join("");
 
 // ---------- the executor ----------
 
@@ -104,6 +118,8 @@ class DurableAgentExecutor implements AgentExecutor {
   execute = async (rc: RequestContext, bus: ExecutionEventBus) => {
     const { taskId, contextId } = rc;
     let ref = refOf(rc.task);
+    // A2UI only for clients that offered a renderer on this message (or on the message that started the task).
+    const ui = wantsA2ui(rc.userMessage.metadata) || uiOf(rc.task);
     if (rc.task && ref) {
       // A follow-up message on an existing task: the answer to an input-required question.
       bus.publish(AgentEvent.task(rc.task));
@@ -112,7 +128,7 @@ class DurableAgentExecutor implements AgentExecutor {
     } else {
       ref = await this.agent.start(`a2a:${contextId}`, userText(rc.userMessage), `a2a:${rc.userMessage.messageId}`);
       bus.publish(AgentEvent.task(Task.fromJSON({
-        id: taskId, contextId, history: [Message.toJSON(rc.userMessage)], metadata: { run: ref },
+        id: taskId, contextId, history: [Message.toJSON(rc.userMessage)], metadata: { run: ref, a2ui: ui },
         status: { state: "TASK_STATE_SUBMITTED", timestamp: now() },
       })));
     }
@@ -122,7 +138,7 @@ class DurableAgentExecutor implements AgentExecutor {
       let settled = false;
       const sent = newSent();
       void this.agent.follow(ref!, (s) => {
-        for (const e of eventsFor(s, taskId, contextId, sent)) bus.publish(e);
+        for (const e of eventsFor(s, taskId, contextId, sent, ui)) bus.publish(e);
         if (isTerminal(s) || s.status === "input_required") { settled = true; void stop?.(); resolve(); }
       }).then((st) => { stop = st; if (settled) void st(); });
     });
@@ -149,7 +165,13 @@ export function agentCard(baseUrl: string): AgentCard {
       { url: `${baseUrl}/a2a/rest`, protocolBinding: "HTTP+JSON", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION },
     ],
     provider: undefined,
-    capabilities: { streaming: true, pushNotifications: true, extendedAgentCard: false, extensions: [] },
+    capabilities: {
+      streaming: true, pushNotifications: true, extendedAgentCard: false,
+      extensions: [{
+        uri: A2UI_EXTENSION, description: "Renders the research report as A2UI 1.0 components", required: false,
+        params: { supportedCatalogIds: [BASIC_CATALOG], acceptsInlineCatalogs: false },
+      }],
+    },
     securitySchemes: {}, securityRequirements: [],
     defaultInputModes: ["text/plain"], defaultOutputModes: ["text/plain"],
     skills: [{
@@ -186,9 +208,9 @@ export async function createA2a(agent: AgentRuntime, db: AdapterDb, baseUrl: str
     stops.push(await agent.follow(ref, async (s) => {
       if (s.partial && s.status === "working") return; // no one is streaming; skip token chunks
       const t = (await store.load(task.id, ctx))!;
-      for (const e of eventsFor(s, task.id, task.contextId, sent)) {
+      for (const e of eventsFor(s, task.id, task.contextId, sent, uiOf(task))) {
         if (e.kind === "artifactUpdate") {
-          t.artifacts = [e.data.artifact!];
+          t.artifacts = [...(t.artifacts ?? []).filter((a) => a.artifactId !== e.data.artifact!.artifactId), e.data.artifact!];
           await pushSender.send(StreamResponse.fromJSON({ artifactUpdate: TaskArtifactUpdateEvent.toJSON(e.data) }), ctx, t);
         } else if (e.kind === "statusUpdate") {
           t.status = e.data.status;

@@ -7,7 +7,11 @@ const PV = "2026-07-28";
 const TASKS = "io.modelcontextprotocol/tasks";
 const EVENTS = "io.modelcontextprotocol/events";
 const clientInfo = { name: "compare-host", version: "0.1.0" };
-const clientCapabilities = { elicitation: { form: {} }, extensions: { [TASKS]: {}, [EVENTS]: {} } };
+const UI = "io.modelcontextprotocol/ui"; // MCP Apps: this host can render text/html;profile=mcp-app Views
+const clientCapabilities = {
+  elicitation: { form: {} },
+  extensions: { [TASKS]: {}, [EVENTS]: {}, [UI]: { mimeTypes: ["text/html;profile=mcp-app"] } },
+};
 const envelope = () => ({
   "io.modelcontextprotocol/protocolVersion": PV, "io.modelcontextprotocol/clientInfo": clientInfo,
   "io.modelcontextprotocol/clientCapabilities": clientCapabilities,

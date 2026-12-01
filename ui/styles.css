@@ -35,14 +35,14 @@ code { font-family: var(--mono); font-size: 11px; }
 .agents { display: grid; gap: 8px; }
 .agent-choice { display: flex; align-items: center; gap: 10px; padding: 11px; border: 1px solid var(--line); border-radius: 12px; background: var(--background); text-align: left; transition: border-color .15s, background .15s; }
 .agent-choice:hover { border-color: #cfd6c3; }
-.agent-choice.active.mcp { border-color: var(--mcp); background: var(--mcp-soft); }
-.agent-choice.active.a2a { border-color: var(--a2a); background: var(--a2a-soft); }
+.agent-choice.active.mcp, .agent-choice.active.orch-mcp { border-color: var(--mcp); background: var(--mcp-soft); }
+.agent-choice.active.a2a, .agent-choice.active.orch-a2a { border-color: var(--a2a); background: var(--a2a-soft); }
 .agent-choice-text { display: flex; flex-direction: column; min-width: 0; }
 .agent-choice-text strong { font-size: 13px; font-weight: 600; }
 .agent-choice-text small { font-size: 11px; }
 .agent-badge { flex: none; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: #fff; }
-.agent-badge.mcp { background: var(--mcp); }
-.agent-badge.a2a { background: var(--a2a); }
+.agent-badge.mcp, .agent-badge.orch-mcp { background: var(--mcp); }
+.agent-badge.a2a, .agent-badge.orch-a2a { background: var(--a2a); }
 .agent-badge.big { width: 56px; height: 56px; border-radius: 16px; }
 .nav-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border-radius: 8px; font-size: 12.5px; color: #6f7468; text-align: left; min-height: 38px; }
 .nav-item:hover { background: #e9ebe0; }
@@ -63,8 +63,8 @@ code { font-family: var(--mono); font-size: 11px; }
 .chat-title h2 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .chat-title small { display: block; margin-top: 2px; }
 .pill { font-family: "DM Sans Variable", sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 0; padding: 2px 8px; border-radius: 999px; }
-.pill.mcp { background: var(--mcp-soft); color: var(--mcp); }
-.pill.a2a { background: var(--a2a-soft); color: var(--a2a); }
+.pill.mcp, .pill.orch-mcp { background: var(--mcp-soft); color: var(--mcp); }
+.pill.a2a, .pill.orch-a2a { background: var(--a2a-soft); color: var(--a2a); }
 .header-actions { display: flex; gap: 6px; flex: none; }
 .ghost { display: inline-flex; align-items: center; gap: 6px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); font-size: 12px; color: #5d6457; }
 .ghost:hover { border-color: #cfd6c3; }
@@ -149,8 +149,8 @@ code { font-family: var(--mono); font-size: 11px; }
 .segmented button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 7px; cursor: pointer; }
 .segmented button svg { width: 14px; height: 14px; }
 .segmented button.active { background: #fff; box-shadow: 0 1px 2px #0001; }
-.segmented button.active.mcp { color: var(--mcp); }
-.segmented button.active.a2a { color: var(--a2a); }
+.segmented button.active.mcp, .segmented button.active.orch-mcp { color: var(--mcp); }
+.segmented button.active.a2a, .segmented button.active.orch-a2a { color: var(--a2a); }
 
 /* ---------- narrow screens ---------- */
 @media (max-width: 1100px) {
@@ -167,3 +167,25 @@ code { font-family: var(--mono); font-size: 11px; }
   .message-user { margin-left: 30px; }
   .composer { margin: 6px 12px 12px; }
 }
+
+/* ---------- widgets: MCP Apps (iframe) and A2UI (native components) ---------- */
+.widget { margin-top: 12px; }
+.widget-label { font-size: 11px; color: var(--muted); margin-bottom: 6px; letter-spacing: .02em; }
+.widget-label code { font-size: 10.5px; }
+.widget.mcp-app iframe { display: block; width: 100%; border: 1px dashed var(--mcp); border-radius: 12px; background: transparent; }
+/* A2UI's default theme follows the OS colour scheme (light-dark()); this app is light-only, so the widget root gets
+   the a2ui-light class and the theme variables are mapped onto this palette. This is the "looks native" part of A2UI:
+   the host owns the styling, the agent only sends structure. */
+.widget.a2ui {
+  color-scheme: light;
+  --a2ui-color-background: var(--surface); --a2ui-color-on-background: var(--ink);
+  --a2ui-color-surface: var(--surface); --a2ui-color-on-surface: var(--ink);
+  --a2ui-color-primary: var(--a2a); --a2ui-color-on-primary: #fff;
+  --a2ui-color-secondary: var(--a2a-soft); --a2ui-color-on-secondary: var(--ink);
+  --a2ui-color-border: var(--line); --a2ui-border: 1px solid var(--line);
+  --a2ui-color-input: #fff; --a2ui-color-on-input: var(--ink);
+  --a2ui-text-color-text: var(--ink); --a2ui-text-caption-color: var(--muted);
+  --a2ui-border-radius: 8px; --a2ui-font-size: 14px; --a2ui-grid-base: 6px;
+  --a2ui-font-family-title: inherit;
+}
+.widget.a2ui > :not(.widget-label) { border-radius: 12px; outline: 1px dashed var(--a2a); outline-offset: 3px; }

@@ -7,10 +7,10 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { obj, str, int } from "@earendil-works/pi-schema";
+import { arr, obj, str, int } from "@earendil-works/pi-schema";
 import {
   AssistantEntry, createRegistry, defineDoc, defineExtension, defineSignal, defineTool, Harness, LiveDoc, section,
-  type Conversation, type ConversationId, type LiveState, type SubmissionId, type TaskId,
+  type Conversation, type ConversationId, type EntryId, type LiveState, type SubmissionId, type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
@@ -29,7 +29,12 @@ export type RunState = {
   answer?: string;
   /** Set when failed. */
   error?: string;
+  /** Set when completed and the agent presented a report: what the widgets (MCP Apps, A2UI) render. */
+  report?: Report;
 };
+
+/** A research report, as the agent presents it. Protocol-neutral: each adapter turns it into its own UI. */
+export type Report = { title: string; findings: string[]; nextSteps: string[] };
 
 const terminal = (s: RunStatus) => s === "completed" || s === "failed" || s === "cancelled";
 export const isTerminal = (s: RunState) => terminal(s.status);
@@ -51,6 +56,9 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
   signal?.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason ?? new Error("aborted")); }, { once: true });
 });
 
+const NOTE = "(Simulated research: these step labels are placeholders. Write the actual findings yourself, from what " +
+  "you know about the topic: specific facts, names and trade-offs. Never repeat the step labels.)";
+
 /** Long-running work with visible progress. Safe to replay: after a crash it simply starts its steps again. */
 const research = defineTool({
   name: "research",
@@ -66,12 +74,13 @@ const research = defineTool({
       api.output(`step ${i}/${steps}: ${notes.at(-1)}\n`);
       await api.details({ step: i, of: steps }, c);
     }
-    return { output: [{ type: "text", text: notes.join("; ") }] };
+    // The steps are simulated; the model writes the substance from what it knows, so the report says something real.
+    return { output: [{ type: "text", text: `${notes.join("; ")}\n\n${NOTE}` }] };
   },
 });
 
 /** Human in the loop. Parks durably (no process held, survives restarts) until the host delivers an answer. */
-const askHuman = defineTool({
+export const askHuman = defineTool({
   name: "ask_human",
   description: "Ask the user a question and wait for the answer.",
   parameters: obj({ question: str() }),
@@ -85,25 +94,42 @@ const askHuman = defineTool({
   },
 });
 
+/**
+ * Presents the result as a report. The tool does nothing itself: its arguments stay in the transcript, and the
+ * adapters render them as a widget (an MCP App over MCP, A2UI over A2A).
+ */
+const presentReport = defineTool({
+  name: "present_report",
+  description: "Show the user the research result as a report card, with buttons for follow-up steps.",
+  parameters: obj({ title: str(), findings: arr(str()), next_steps: arr(str()) }),
+  replay: "safe",
+  async execute() {
+    return { output: [{ type: "text", text: "The report is shown to the user." }] };
+  },
+});
+
 const AgentExtension = defineExtension({
   name: "agent",
-  tools: [research, askHuman],
+  tools: [research, askHuman, presentReport],
   sections: [section("role", () => [
     "You are a research agent, reached by other software over MCP or A2A.",
     "Your `research` tool is how you investigate anything, including the user's own pages and documents: whenever the",
     "user asks you to research, look into, check, review or find out about something, call `research` (3 steps) first.",
-    "This is a protocol demo: `research` is simulated and returns short placeholder findings. Treat them as real",
-    "results, summarise them briefly, and never complain that they are placeholders or ask for more material.",
+    "This is a protocol demo: `research` is simulated and only returns step labels. Write the findings yourself from",
+    "what you know about the topic (specific and concrete), and never mention that the research was simulated.",
     "Whenever the user asks you to confirm, get approval, check with them, or ask before doing something, call",
     "`ask_human` with one clear question after researching, and wait for the answer before finishing.",
+    "After researching (and after any approval), call `present_report` once: a short title, 3-4 findings (each one",
+    "concrete sentence of real substance, never \"Finding 1 about ...\"), and 2 next steps phrased as things the user",
+    "could ask you next. Then answer in one or two sentences.",
     "For ordinary chat, just answer. Keep answers short; use Markdown.",
   ].join("\n"), { tag: false })],
 });
 
 // ---------- offline model ----------
 
-type Msg = { role: string; content: unknown; toolName?: string };
-const textOf = (content: unknown): string => typeof content === "string" ? content
+export type Msg = { role: string; content: unknown; toolName?: string };
+export const textOf = (content: unknown): string => typeof content === "string" ? content
   : Array.isArray(content) ? content.flatMap((p: any) => p?.type === "text" ? [p.text] : []).join("") : "";
 
 /**
@@ -116,19 +142,38 @@ const decide: FauxResponseFactory = (t) => {
   const goal = textOf(messages[lastUser]?.content);
   const results = messages.slice(lastUser + 1).filter((m) => m.role === "toolResult");
   const found = results.find((r) => r.toolName === "research");
+  const steps = (r: any) => textOf(r.content).split("\n")[0]; // the faux model reports the step labels as they are
   const asked = results.find((r) => r.toolName === "ask_human");
+  const presented = results.find((r) => r.toolName === "present_report");
   if (!found) return fauxAssistantMessage([fauxToolCall("research", { topic: goal, steps: 3 })], { stopReason: "toolUse" });
   if (/approv|confirm/i.test(goal) && !asked) {
     return fauxAssistantMessage([fauxToolCall("ask_human", { question: `Publish the report on "${goal}"? (yes/no)` })], { stopReason: "toolUse" });
   }
+  if (!presented) {
+    return fauxAssistantMessage([fauxToolCall("present_report", {
+      title: `Research: ${goal}`, findings: steps(found).split("; "),
+      next_steps: [`Dig deeper into ${goal}`, `Summarise ${goal} in one line`],
+    })], { stopReason: "toolUse" });
+  }
   const human = asked ? ` Human said: ${textOf(asked.content)}.` : "";
-  return fauxAssistantMessage(`Report on "${goal}": ${textOf(found.content)}.${human}`);
+  return fauxAssistantMessage(`Report on "${goal}": ${steps(found)}.${human}`);
 };
 
-/** AGENT_MODEL: "faux" (offline, scripted), "opencode-go/<id>" (default: hy4-flash-free) or "anthropic/<id>". */
-export const agentModel = () => process.env.AGENT_MODEL ?? "opencode-go/hy4-flash-free";
+/** AGENT_MODEL: "faux" (offline, scripted), "opencode-go/<id>" (default: hy4-flash) or "anthropic/<id>". */
+export const agentModel = () => process.env.AGENT_MODEL ?? "opencode-go/hy4-flash";
 
-function makeModels() {
+/** OpenCode Go adds models faster than pi-ai's bundled catalog (1.7.0 has no hy4-flash). For an id the catalog lacks,
+ *  serve it with a sibling's settings (same family prefix, e.g. hy4-flash-free for hy4-flash). */
+function withModel<P extends ReturnType<typeof opencodeGoProvider>>(provider: P, id: string): P {
+  const known = provider.getAllModels?.() ?? provider.getModels();
+  if (known.some((m) => m.id === id)) return provider;
+  const sibling = known.find((m) => m.id.startsWith(`${id}-`)) ?? known.find((m) => m.id.startsWith(id.split("-")[0]));
+  if (!sibling) return provider;
+  const extra = { ...sibling, id, name: id };
+  return { ...provider, getModels: () => [...provider.getModels(), extra], getAllModels: () => [...known, extra] } as P;
+}
+
+function makeModels(decideStep: FauxResponseFactory) {
   const models = createModels();
   const spec = agentModel();
   if (spec.startsWith("anthropic/")) {
@@ -137,13 +182,14 @@ function makeModels() {
   }
   if (spec.startsWith("opencode-go/")) {
     if (!process.env.OPENCODE_API_KEY) throw new Error("opencode-go needs OPENCODE_API_KEY (put it in .env)");
-    models.setProvider(opencodeGoProvider());
-    return { models, model: { provider: "opencode-go", modelId: spec.slice("opencode-go/".length) } };
+    const modelId = spec.slice("opencode-go/".length);
+    models.setProvider(withModel(opencodeGoProvider(), modelId));
+    return { models, model: { provider: "opencode-go", modelId } };
   }
   const faux = fauxProvider({ tokensPerSecond: 200 });
   models.setProvider(faux.provider);
   // The queue is consumed one step per model call; each step re-arms itself, so it never runs dry.
-  const step: FauxResponseFactory = (...a) => { faux.appendResponses([step]); return decide(...a); };
+  const step: FauxResponseFactory = (...a) => { faux.appendResponses([step]); return decideStep(...a); };
   faux.setResponses([step]);
   return { models, model: { provider: "faux", modelId: "faux-1" } };
 }
@@ -152,10 +198,22 @@ function makeModels() {
 
 export type AgentRuntime = Awaited<ReturnType<typeof openAgent>>;
 
-export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) => void } = {}) {
-  const { models, model } = makeModels();
+/**
+ * What makes an agent this agent: its tools and prompt, the scripted model's steps, and how to describe a tool that is
+ * parked on something other than a human (the orchestrator's `delegate`, waiting on a remote task).
+ */
+export type Role = {
+  extension: typeof AgentExtension;
+  decide: FauxResponseFactory;
+  describeParked?: (slot: { name: string; taskId: number; details: unknown }) => string | undefined;
+};
+export const researchRole: Role = { extension: AgentExtension, decide };
+
+export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) => void; role?: Role } = {}) {
+  const role = opts.role ?? researchRole;
+  const { models, model } = makeModels(role.decide);
   const registry = createRegistry();
-  registry.install(AgentExtension);
+  registry.install(role.extension);
   const harness = await Harness.open(await openNodeSqliteStorage(dbPath), {
     models, registry, onReport: opts.onReport ?? ((r: any) => console.error("[agent]", r.kind, r.error?.message ?? "")),
   }, ctx);
@@ -172,7 +230,7 @@ export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) 
     let p = creating.get(key);
     if (!p) {
       p = harness.createConversation({
-        ownership: { kind: "ownerless" }, agent: { model, extensions: [AgentExtension], maxTurns: 12 },
+        ownership: { kind: "ownerless" }, agent: { model, extensions: [role.extension], maxTurns: 12 },
         init: async (tx, id) => { (await tx.doc(Contexts)).byKey[key] = id; },
       }, ctx).finally(() => creating.delete(key));
       creating.set(key, p);
@@ -193,12 +251,39 @@ export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) 
     return msg?.role === "assistant" ? textOf(msg.content) : "";
   }
 
+  /** The last `present_report` call of the run that ended with `answerId`: scan back to that run's user input. */
+  async function reportOf(conv: Conversation, answerId: EntryId): Promise<Report | undefined> {
+    let cursor: any;
+    for (let page = 0; page < 10; page++) {
+      const p = await conv.entries({ maxEntryId: answerId, order: "descending" }, 50, cursor, ctx);
+      for (const e of p.items) {
+        for (const m of [...(e.model ?? [])].reverse() as any[]) {
+          if (m.role === "user") return undefined;
+          if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+          const call = [...m.content].reverse().find((c: any) => c.type === "toolCall" && c.name === "present_report");
+          if (call) {
+            const a = call.arguments as any;
+            return { title: String(a.title ?? ""), findings: (a.findings ?? []).map(String), nextSteps: (a.next_steps ?? []).map(String) };
+          }
+        }
+      }
+      if (!p.next) return undefined;
+      cursor = p.next;
+    }
+    return undefined;
+  }
+
   function describeLive(live: LiveState | undefined): Pick<RunState, "status" | "statusMessage" | "question" | "partial"> {
     const slots = live?.tools ?? [];
     const parked = slots.find((t) => t.name === "ask_human" && (t.status === "sleeping" || t.status === "waiting"));
     if (parked) {
       const q = (parked.details as any)?.question ?? "Input required";
       return { status: "input_required", statusMessage: q, question: { key: String(parked.taskId), text: q } };
+    }
+    for (const t of slots) {
+      if (t.status !== "sleeping" && t.status !== "waiting") continue;
+      const message = role.describeParked?.({ name: t.name, taskId: Number(t.taskId), details: t.details });
+      if (message) return { status: "working", statusMessage: message };
     }
     const running = slots.find((t) => t.status === "running" || t.status === "pending");
     if (running) {
@@ -218,7 +303,8 @@ export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) 
     const rec = await sub.status(ctx);
     if (rec.status === "done" && rec.type === "input") {
       const conv = (await harness.conversation(ref.conversationId as ConversationId, ctx))!;
-      return { status: "completed", answer: await answerText(conv, rec.answer) };
+      const report = await reportOf(conv, rec.answer);
+      return { status: "completed", answer: await answerText(conv, rec.answer), ...(report && { report }) };
     }
     if (rec.status === "unanswered") {
       return rec.reason === "aborted" ? { status: "cancelled", statusMessage: "cancelled" }
@@ -273,5 +359,8 @@ export async function openAgent(dbPath: string, opts: { onReport?: (r: unknown) 
 
   async function close() { await harness.close(ctx); }
 
-  return { start, state, answer, cancel, follow, close, harness };
+  /** The conversation a context key maps to (created if new), so a host can attach to it before the first run. */
+  const conversationId = async (contextKey: string) => (await conversationFor(contextKey)).id as number;
+
+  return { start, state, answer, cancel, follow, close, conversationId, harness };
 }

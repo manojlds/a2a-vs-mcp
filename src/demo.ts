@@ -5,7 +5,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connectA2a, pushReceiver, stateName } from "./clients/a2a-client.ts";
-import { connectMcp } from "./clients/mcp-client.ts";
+import { connectMcp, rpc } from "./clients/mcp-client.ts";
+import { A2UI_EXTENSION, BASIC_CATALOG } from "./a2ui.ts";
 
 const PORT = Number(process.env.DEMO_PORT ?? 4410);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -140,6 +141,24 @@ async function crashWhileWaiting(clients: Clients): Promise<Clients> {
 
 async function notifications({ mcp, a2a }: Clients) {
   title("7. Hearing about progress without holding the task call open");
+  // Standard: the Tasks extension's status notifications. One listen request, the full task on every change.
+  const started = await mcp.toolsCall("run_agent", { goal: "status notifications" }) as any;
+  const tid = started.result.taskId as string;
+  const statuses: string[] = [];
+  const ac = new AbortController();
+  let acked: unknown;
+  const listening = rpc(`${BASE}/mcp`, { method: "subscriptions/listen", params: { notifications: { taskIds: [tid] } } }, {
+    signal: ac.signal,
+    onNotification: (n) => {
+      if (n.method === "notifications/subscriptions/acknowledged") acked = n.params.notifications.taskIds;
+      if (n.method === "notifications/tasks") statuses.push(`${n.params.status}${n.params.statusMessage ? ` (${n.params.statusMessage.slice(0, 24)})` : ""}`);
+    },
+  }).catch(() => undefined);
+  await until(async () => statuses.some((x) => x.startsWith("completed")));
+  ac.abort(); await listening;
+  log("mcp", `subscriptions/listen acknowledged ${JSON.stringify(acked)}; ${statuses.length} notifications/tasks: ${statuses.map((x) => x.split(" ")[0]).filter((x, i, a) => x !== a[i - 1]).join(" -> ")}`);
+
+  // This server's own Events event type, which also carries the partial answer text (not standard).
   const seen: string[] = [];
   const stop = mcp.streamEvents({}, (method, p) => {
     if (method === "notifications/events/event") seen.push(`${p.data.status}${p.data.statusMessage ? `: ${p.data.statusMessage}` : ""}`);
@@ -163,6 +182,95 @@ async function notifications({ mcp, a2a }: Clients) {
   void m;
 }
 
+async function widgets({ mcp }: Clients) {
+  title("8. Widgets: MCP Apps vs A2UI");
+  const tool = (await mcp.tools()).find((t) => t.name === "run_agent") as any;
+  const uri = tool?._meta?.ui?.resourceUri;
+  const res = await rpc(`${BASE}/mcp`, { method: "resources/read", params: { uri } }) as any;
+  const view = res.result?.contents?.[0];
+  log("mcp", `run_agent _meta.ui.resourceUri = ${uri}; resources/read -> ${view?.mimeType}, ${view?.text?.length ?? 0} bytes of HTML`);
+  const r = await mcp.toolsCall("run_agent", { goal: "widgets" }) as any;
+  const taskId = r.result.taskId as string;
+  const done = await until(async () => { const t = (await mcp.tasksGet(taskId)).result; return t?.status === "completed" && t; });
+  log("mcp", "result.structuredContent (the View renders this):", JSON.stringify(done.result.structuredContent));
+
+  const card = await (await fetch(`${BASE}/.well-known/agent-card.json`)).json();
+  const ext = card.capabilities.extensions.find((e: any) => e.uri === A2UI_EXTENSION);
+  log("a2a", `agent card extension ${ext?.uri}; catalogs: ${ext?.params?.supportedCatalogIds?.join(", ")}`);
+  const message = { messageId: crypto.randomUUID(), role: "ROLE_USER", parts: [{ text: "widgets" }],
+    metadata: { a2uiRendererCapabilities: { "1.0": { supportedCatalogIds: [BASIC_CATALOG] } } } };
+  const body = await (await fetch(`${BASE}/a2a/jsonrpc`, {
+    method: "POST", headers: { "content-type": "application/json", "A2A-Version": "1.0", "X-A2A-Extensions": A2UI_EXTENSION },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "SendMessage", params: { message } }),
+  })).json();
+  const ui = body.result?.task?.artifacts?.find((a: any) => a.name === "report-ui");
+  const msgs = ui?.parts?.[0]?.data ?? [];
+  log("a2a", `artifact report-ui: ${ui?.parts?.[0]?.metadata?.mimeType}, ${msgs.length} A2UI messages: ${msgs.map((m: any) => Object.keys(m).find((k) => k !== "version")).join(", ")}`);
+  // Check them the way a renderer would: the official A2UI processor with the basic catalog.
+  const { MessageProcessor } = await import("@a2ui/web_core");
+  const { basicCatalog } = await import("@a2ui/web_core/catalogs/basic/v1" as any);
+  const processor = new MessageProcessor([basicCatalog]);
+  processor.processMessages(msgs);
+  const surface = [...processor.model.surfacesMap.values()][0] as any;
+  log("a2a", `A2UI processor accepted them: surface ${surface?.id} with ${surface?.componentsModel?.entries?.size ?? surface?.componentsModel?.size ?? "?"} components`);
+}
+
+async function agentToAgent(clients: Clients): Promise<Clients> {
+  title("9. Agent to agent: an orchestrator agent delegates to the research agent");
+  // The orchestrator lives in the server; the chat gateway's API drives it like the UI does.
+  const api = async (path: string, body?: unknown) => (await fetch(`${BASE}/api${path}`, body === undefined ? undefined
+    : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json() as Promise<any>;
+  const lastTurn = async (id: string) => { const t = await api(`/threads/${id}`); return { t, turn: t.turns.at(-1) }; };
+  const run = async (via: "mcp" | "a2a", ref: string) => api(`/orchestrator/${via}/runs/${ref.replace(":", "/")}`);
+  const chat = async (via: "mcp" | "a2a", text: string) => {
+    const t = await api("/threads", { agent: `orch-${via}` });
+    await api(`/threads/${t.id}/messages`, { text });
+    return t.id as string;
+  };
+  const remoteStatus = async (c: Clients, via: "mcp" | "a2a", task: string) => via === "mcp"
+    ? (await c.mcp.tasksGet(task)).result?.status : stateName((await c.a2a.getTask(task)).status?.state);
+
+  for (const via of ["mcp", "a2a"] as const) {
+    // A question from the research agent travels up to the orchestrator's human, and the answer back down.
+    const id = await chat(via, "pricing page, confirm before publishing");
+    const { turn: waiting } = await until(async () => { const r = await lastTurn(id); return r.turn?.phase === "waiting" && r; });
+    log(via, `orchestrator asks its human: "${waiting.question}" -> yes`);
+    await api(`/threads/${id}/answer`, { text: "yes" });
+    const { t, turn } = await until(async () => { const r = await lastTurn(id); return r.turn?.phase === "done" && r; });
+    const calls = t.wire.filter((f: any) => f.dir === "out").map((f: any) => f.label).filter((l: string, i: number, a: string[]) => l !== a[i - 1]);
+    log(via, "=>", turn.text);
+    log(via, `orchestrator -> research agent: ${calls.join(", ")}`);
+
+    // Cancelling the orchestrator cancels the task it delegated.
+    const slow = await chat(via, "something slow");
+    const { turn: started } = await until(async () => { const r = await lastTurn(slow); return r.turn?.taskId && r; });
+    const { delegations } = await until(async () => { const r = await run(via, started.taskId); return r.delegations.length > 0 && r; });
+    await api(`/threads/${slow}/cancel`, {});
+    await until(async () => (await lastTurn(slow)).turn?.phase === "cancelled");
+    const remote = await until(async () => { const s = await remoteStatus(clients, via, delegations[0].task); return (s === "cancelled" || s === "canceled") && s; });
+    log(via, `cancelled the orchestrator -> its delegated task ${delegations[0].task.slice(0, 8)} is ${remote}`);
+  }
+
+  // The caller crashes while it waits on the research agent; after a restart it picks the remote task up again.
+  const refs: Record<string, string> = {};
+  for (const via of ["mcp", "a2a"] as const) {
+    const id = await chat(via, "crash safety");
+    const { turn } = await until(async () => { const r = await lastTurn(id); return r.turn?.taskId && r; });
+    await until(async () => (await run(via, turn.taskId)).delegations.length > 0);
+    refs[via] = turn.taskId;
+  }
+  console.log(`${c.bold}   ** kill -9 while both orchestrators wait on a delegated task, restart **${c.off}`);
+  await crashServer();
+  await startServer();
+  const fresh = { mcp: await connectMcp(`${BASE}/mcp`), a2a: await connectA2a(BASE) };
+  for (const via of ["mcp", "a2a"] as const) {
+    const r = await until(async () => { const x = await run(via, refs[via]); return x.state.status === "completed" && x; });
+    log(via, `after restart the orchestrator followed task ${r.delegations[0].task.slice(0, 8)} again =>`, r.state.answer);
+  }
+  await clients.mcp.close().catch(() => {});
+  return fresh;
+}
+
 // ---------- main ----------
 await startServer();
 console.log(`${c.dim}server on ${BASE}, data in ${DATA}${c.off}`);
@@ -176,6 +284,8 @@ try {
   if (want("crash")) clients = await crashResume(clients);
   if (want("crash-input")) clients = await crashWhileWaiting(clients);
   if (want("events")) await notifications(clients);
+  if (want("widgets")) await widgets(clients);
+  if (want("agents")) clients = await agentToAgent(clients);
 } finally {
   await clients.mcp.close().catch(() => {});
   server?.kill("SIGTERM");
